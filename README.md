@@ -24,18 +24,21 @@ A high-performance [Model Context Protocol (MCP)](https://modelcontextprotocol.i
 
 ## Available Tools
 
-The server exposes 19 tools to MCP clients:
+The server exposes 24 tools to MCP clients:
 
 ### Reading & Discovery Tools
 | Tool Name | Parameters | Description |
 |:---|:---|:---|
 | `search_content` | `query` *(string, required)*<br>`page` *(integer, optional)*<br>`count` *(integer, optional)* | Performs a full-text search across BookStack shelves, books, chapters, and pages. Returns IDs, titles, slugs, and sanitized match snippets. |
 | `read_page` | `page_id` *(integer, required)* | Retrieves the full contents of a specific BookStack page formatted in Markdown. |
-| `list_books` | `page` *(integer, optional)*<br>`count` *(integer, optional)* | Lists books in the instance with their IDs, names, slugs, and short descriptions. |
-| `get_book_details`| `book_id` *(integer, required)* | Retrieves detailed book information, including its table of contents, chapters, and nested pages. |
-| `list_shelves` | `page` *(integer, optional)*<br>`count` *(integer, optional)* | Lists all bookshelves in the BookStack instance with IDs, names, and slugs. |
-| `list_chapters` | `book_id` *(integer, optional)* | Lists chapters in the instance, optionally filtered by parent book ID. |
-| `read_chapter` | `chapter_id` *(integer, required)* | Retrieves chapter details, description, and list of child pages within the chapter. |
+| `list_books` | `page` *(integer, optional)*<br>`count` *(integer, optional)* | Lists books in the instance with their IDs, names, slugs, short descriptions, and total count (supports pagination). |
+| `get_book_details`| `book_id` *(integer, required)* | Retrieves detailed book information, including its URL, tags, table of contents, chapters, and nested pages. |
+| `list_shelves` | `page` *(integer, optional)*<br>`count` *(integer, optional)* | Lists all bookshelves in the BookStack instance with IDs, names, slugs, and total count. |
+| `get_shelf_details` | `shelf_id` *(integer, required)* | Retrieves detailed shelf information, including its URL, tags, and assigned books. |
+| `list_chapters` | `book_id` *(integer, optional)*<br>`page` *(integer, optional)*<br>`count` *(integer, optional)* | Lists chapters in the instance, optionally filtered by parent book ID, with pagination support and total count. |
+| `read_chapter` | `chapter_id` *(integer, required)* | Retrieves chapter details, URL, description, and list of child pages within the chapter. |
+| `list_pages` | `book_id` *(integer, optional)*<br>`chapter_id` *(integer, optional)*<br>`page` *(integer, optional)*<br>`count` *(integer, optional)*<br>`sort` *(string, optional)* | Lists pages in BookStack with optional book/chapter filtering, sorting (e.g. `"-updated_at"`, `"+name"`), pagination, and audit timestamps. |
+| `get_recent_activity` | `count` *(integer, optional)*<br>`activity_type` *(string, optional)* | Retrieves recent activity and audit events via `/api/audit-log` (for admins) or falls back to recently updated pages otherwise. |
 
 ### Content Creation & Update Tools
 | Tool Name | Parameters | Description |
@@ -44,10 +47,12 @@ The server exposes 19 tools to MCP clients:
 | `update_page` | `page_id` *(integer, required)*<br>`name` *(string, optional)*<br>`book_id` *(integer, optional)*<br>`chapter_id` *(integer, optional)*<br>`markdown` *(string, optional)*<br>`html` *(string, optional)*<br>`tags` *(array, optional)*<br>`priority` *(integer, optional)* | Updates an existing page's name, Markdown/HTML content, or parent location. |
 | `create_chapter` | `book_id` *(integer, required)*<br>`name` *(string, required)*<br>`description` *(string, optional)*<br>`tags` *(array, optional)*<br>`priority` *(integer, optional)* | Creates a new chapter within a book. |
 | `update_chapter` | `chapter_id` *(integer, required)*<br>`book_id` *(integer, optional)*<br>`name` *(string, optional)*<br>`description` *(string, optional)*<br>`tags` *(array, optional)*<br>`priority` *(integer, optional)* | Updates an existing chapter's name, description, or parent book. |
-| `create_book` | `name` *(string, required)*<br>`description` *(string, optional)*<br>`tags` *(array, optional)* | Creates a new book in the instance. |
+| `create_book` | `name` *(string, required)*<br>`description` *(string, optional)*<br>`shelf_ids` *(array of int, optional)*<br>`tags` *(array, optional)* | Creates a new book in the instance. If `shelf_ids` is provided, safely links the newly created book to the specified shelves without removing existing books. |
 | `update_book` | `book_id` *(integer, required)*<br>`name` *(string, optional)*<br>`description` *(string, optional)*<br>`tags` *(array, optional)* | Updates an existing book's name or description. |
 | `create_shelf` | `name` *(string, required)*<br>`description` *(string, optional)*<br>`books` *(array of int, optional)*<br>`tags` *(array, optional)* | Creates a new bookshelf with optional book assignments. |
-| `update_shelf` | `shelf_id` *(integer, required)*<br>`name` *(string, optional)*<br>`description` *(string, optional)*<br>`books` *(array of int, optional)*<br>`tags` *(array, optional)* | Updates an existing shelf's name, description, or assigned books. |
+| `update_shelf` | `shelf_id` *(integer, required)*<br>`name` *(string, optional)*<br>`description` *(string, optional)*<br>`books` *(array of int, optional)*<br>`tags` *(array, optional)* | Updates an existing shelf's name, description, or assigned books. **Note:** `books` replaces the entire list of books on the shelf. |
+| `add_books_to_shelf` | `shelf_id` *(integer, required)*<br>`book_ids` *(array of int, required)* | Safely appends books to a shelf without removing existing books. |
+| `remove_books_from_shelf` | `shelf_id` *(integer, required)*<br>`book_ids` *(array of int, required)* | Safely removes specific books from a shelf while preserving the rest. |
 
 ### Guarded Deletion Tools
 *Requires `BOOKSTACK_ALLOW_DELETE=true` in environment and `confirm: true` parameter.*
@@ -112,10 +117,11 @@ Here are practical examples of tool calls sent by MCP clients:
 
 ### 4. Managing Books, Chapters, and Shelves
 ```json
-// create_book
+// create_book (with optional shelf_ids to link without removing existing books)
 {
   "name": "DevOps Handbook",
-  "description": "Guides and playbooks for cloud operations"
+  "description": "Guides and playbooks for cloud operations",
+  "shelf_ids": [1, 3]
 }
 
 // create_chapter
@@ -130,6 +136,17 @@ Here are practical examples of tool calls sent by MCP clients:
   "name": "Engineering Knowledge Base",
   "description": "All core engineering handbooks and standards",
   "books": [10, 12, 15]
+}
+
+// get_shelf_details
+{
+  "shelf_id": 1
+}
+
+// add_books_to_shelf (safely append without removing existing books)
+{
+  "shelf_id": 1,
+  "book_ids": [18, 21]
 }
 ```
 

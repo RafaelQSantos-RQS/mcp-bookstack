@@ -152,6 +152,8 @@ pub struct BookDetails {
     pub name: String,
     pub slug: String,
     #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
     pub description_html: Option<String>,
@@ -209,6 +211,8 @@ pub struct ChapterDetails {
     pub book_id: u64,
     pub name: String,
     pub slug: String,
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -308,6 +312,10 @@ pub struct PageDetails {
     #[serde(default)]
     pub editor: Option<String>,
     #[serde(default)]
+    pub book_slug: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
     pub tags: Option<Vec<Tag>>,
     #[serde(default)]
     pub comments: Option<serde_json::Value>,
@@ -341,6 +349,8 @@ pub struct ShelfDetails {
     pub id: u64,
     pub name: String,
     pub slug: String,
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]

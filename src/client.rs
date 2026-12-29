@@ -23,6 +23,15 @@ impl std::fmt::Display for ApiHttpError {
 
 impl std::error::Error for ApiHttpError {}
 
+/// Convert a 1-indexed `page` and optional `count` (default 100) into BookStack's
+/// `offset` query parameter for standard listing endpoints.
+fn pagination_offset(page: Option<u32>, count: Option<u32>) -> Option<u32> {
+    let p = page?;
+    let effective_page = p.max(1);
+    let effective_count = count.unwrap_or(100);
+    Some((effective_page - 1).saturating_mul(effective_count))
+}
+
 /// HTTP client wrapper for interacting with the BookStack REST API.
 #[derive(Debug, Clone)]
 pub struct BookStackClient {
@@ -107,6 +116,29 @@ impl BookStackClient {
     /// URL helper for the audit log endpoint.
     pub fn audit_log_url(&self) -> String {
         format!("{}/api/audit-log", self.base_url)
+    }
+
+    /// Web UI URL helper for a book.
+    pub fn book_web_url(&self, slug: &str) -> String {
+        format!("{}/books/{}", self.base_url, slug)
+    }
+
+    /// Web UI URL helper for a shelf.
+    pub fn shelf_web_url(&self, slug: &str) -> String {
+        format!("{}/shelves/{}", self.base_url, slug)
+    }
+
+    /// Web UI URL helper for a chapter.
+    pub fn chapter_web_url(&self, book_slug: &str, chapter_slug: &str) -> String {
+        format!("{}/books/{}/chapter/{}", self.base_url, book_slug, chapter_slug)
+    }
+
+    /// Web UI URL helper for a page. Falls back to `/link/{id}` when `book_slug` is absent or empty.
+    pub fn page_web_url(&self, book_slug: Option<&str>, page_slug: &str, page_id: u64) -> String {
+        match book_slug {
+            Some(bs) if !bs.is_empty() => format!("{}/books/{}/page/{}", self.base_url, bs, page_slug),
+            _ => format!("{}/link/{}", self.base_url, page_id),
+        }
     }
 
     /// Search across BookStack content (books, chapters, pages, shelves).
@@ -214,19 +246,19 @@ impl BookStackClient {
     }
 
     /// List books.
-    /// Calls `GET {base_url}/api/books` (unwrapping the `data` array).
+    /// Calls `GET {base_url}/api/books`.
     pub async fn list_books(
         &self,
         page: Option<u32>,
         count: Option<u32>,
-    ) -> Result<Vec<BookListItem>> {
+    ) -> Result<ListResponse<BookListItem>> {
         let mut req = self
             .client
             .get(self.books_url())
             .header(reqwest::header::AUTHORIZATION, &self.auth_header);
 
-        if let Some(p) = page {
-            req = req.query(&[("page", p.to_string())]);
+        if let Some(offset) = pagination_offset(page, count) {
+            req = req.query(&[("offset", offset.to_string())]);
         }
         if let Some(c) = count {
             req = req.query(&[("count", c.to_string())]);
@@ -246,7 +278,7 @@ impl BookStackClient {
             .json::<ListResponse<BookListItem>>()
             .await
             .context("Failed to deserialize books list response")?;
-        Ok(list_resp.data)
+        Ok(list_resp)
     }
 
     /// Get book details.
@@ -276,7 +308,12 @@ impl BookStackClient {
 
     /// List chapters.
     /// Calls `GET {base_url}/api/chapters`.
-    pub async fn list_chapters(&self, book_id: Option<u64>) -> Result<Vec<ChapterListItem>> {
+    pub async fn list_chapters(
+        &self,
+        book_id: Option<u64>,
+        page: Option<u32>,
+        count: Option<u32>,
+    ) -> Result<ListResponse<ChapterListItem>> {
         let mut req = self
             .client
             .get(self.chapters_url())
@@ -284,6 +321,12 @@ impl BookStackClient {
 
         if let Some(bid) = book_id {
             req = req.query(&[("filter[book_id]", bid.to_string())]);
+        }
+        if let Some(offset) = pagination_offset(page, count) {
+            req = req.query(&[("offset", offset.to_string())]);
+        }
+        if let Some(c) = count {
+            req = req.query(&[("count", c.to_string())]);
         }
 
         let resp = req
@@ -300,7 +343,7 @@ impl BookStackClient {
             .json::<ListResponse<ChapterListItem>>()
             .await
             .context("Failed to deserialize chapters list response")?;
-        Ok(list_resp.data)
+        Ok(list_resp)
     }
 
     /// Get chapter details.
@@ -334,14 +377,14 @@ impl BookStackClient {
         &self,
         page: Option<u32>,
         count: Option<u32>,
-    ) -> Result<Vec<ShelfListItem>> {
+    ) -> Result<ListResponse<ShelfListItem>> {
         let mut req = self
             .client
             .get(self.shelves_url())
             .header(reqwest::header::AUTHORIZATION, &self.auth_header);
 
-        if let Some(p) = page {
-            req = req.query(&[("page", p.to_string())]);
+        if let Some(offset) = pagination_offset(page, count) {
+            req = req.query(&[("offset", offset.to_string())]);
         }
         if let Some(c) = count {
             req = req.query(&[("count", c.to_string())]);
@@ -362,7 +405,7 @@ impl BookStackClient {
             .json::<ListResponse<ShelfListItem>>()
             .await
             .context("Failed to deserialize shelves list response")?;
-        Ok(list_resp.data)
+        Ok(list_resp)
     }
 
     /// Get shelf details.
@@ -399,7 +442,7 @@ impl BookStackClient {
         page: Option<u32>,
         count: Option<u32>,
         sort: Option<&str>,
-    ) -> Result<Vec<PageListItem>> {
+    ) -> Result<ListResponse<PageListItem>> {
         let mut req = self
             .client
             .get(self.pages_url())
@@ -411,8 +454,8 @@ impl BookStackClient {
         if let Some(cid) = chapter_id {
             req = req.query(&[("filter[chapter_id]", cid.to_string())]);
         }
-        if let Some(p) = page {
-            req = req.query(&[("page", p.to_string())]);
+        if let Some(offset) = pagination_offset(page, count) {
+            req = req.query(&[("offset", offset.to_string())]);
         }
         if let Some(c) = count {
             req = req.query(&[("count", c.to_string())]);
@@ -435,7 +478,7 @@ impl BookStackClient {
             .json::<ListResponse<PageListItem>>()
             .await
             .context("Failed to deserialize pages list response")?;
-        Ok(list_resp.data)
+        Ok(list_resp)
     }
 
     /// Fetch system audit log entries (`GET {base_url}/api/audit-log`).
@@ -452,8 +495,8 @@ impl BookStackClient {
             .get(self.audit_log_url())
             .header(reqwest::header::AUTHORIZATION, &self.auth_header);
 
-        if let Some(p) = page {
-            req = req.query(&[("page", p.to_string())]);
+        if let Some(offset) = pagination_offset(page, count) {
+            req = req.query(&[("offset", offset.to_string())]);
         }
         if let Some(c) = count {
             req = req.query(&[("count", c.to_string())]);
@@ -767,6 +810,54 @@ impl BookStackClient {
             .await
             .with_context(|| format!("Failed to deserialize updated shelf {} details", id))?;
         Ok(shelf)
+    }
+
+    /// Add books to an existing shelf, preserving existing order and deduplicating.
+    pub async fn add_books_to_shelf(&self, shelf_id: u64, book_ids: &[u64]) -> Result<ShelfDetails> {
+        let shelf = self.get_shelf(shelf_id).await?;
+        let mut merged: Vec<u64> = shelf
+            .books
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| b.id)
+            .collect();
+        for &id in book_ids {
+            if !merged.contains(&id) {
+                merged.push(id);
+            }
+        }
+        self.update_shelf(
+            shelf_id,
+            &UpdateShelfPayload {
+                books: Some(merged),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Remove books from an existing shelf, preserving the order of remaining books.
+    pub async fn remove_books_from_shelf(
+        &self,
+        shelf_id: u64,
+        book_ids: &[u64],
+    ) -> Result<ShelfDetails> {
+        let shelf = self.get_shelf(shelf_id).await?;
+        let remaining: Vec<u64> = shelf
+            .books
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| b.id)
+            .filter(|id| !book_ids.contains(id))
+            .collect();
+        self.update_shelf(
+            shelf_id,
+            &UpdateShelfPayload {
+                books: Some(remaining),
+                ..Default::default()
+            },
+        )
+        .await
     }
 
     /// Delete a shelf.

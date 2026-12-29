@@ -45,13 +45,13 @@ async fn spawn_mock_bookstack() -> (String, tokio::task::JoinHandle<()>) {
                     (
                         "200 OK",
                         "application/json",
-                        r#"{"id":20,"book_id":10,"name":"New Chapter","slug":"new-chapter"}"#,
+                        r#"{"id":20,"book_id":10,"book_slug":"advanced-systems","name":"New Chapter","slug":"new-chapter"}"#,
                     )
                 } else if first_line.starts_with("PUT /api/chapters/20") {
                     (
                         "200 OK",
                         "application/json",
-                        r#"{"id":20,"book_id":10,"name":"Updated Chapter","slug":"updated-chapter"}"#,
+                        r#"{"id":20,"book_id":10,"book_slug":"advanced-systems","name":"Updated Chapter","slug":"updated-chapter"}"#,
                     )
                 } else if first_line.starts_with("DELETE /api/chapters/20") {
                     ("204 No Content", "text/plain", "")
@@ -111,13 +111,19 @@ async fn spawn_mock_bookstack() -> (String, tokio::task::JoinHandle<()>) {
                     (
                         "200 OK",
                         "application/json",
-                        r#"{"id":10,"name":"Advanced Systems","slug":"advanced-systems","description":"Deep systems guide","created_at":"2026-11-01T08:00:00Z","updated_at":"2026-11-25T12:00:00Z","updated_by":{"id":1,"name":"Admin"},"contents":[{"id":20,"name":"Concurrency","slug":"concurrency","type":"chapter","pages":[{"id":42,"name":"Rust Guide","slug":"rust-guide"}]}]}"#,
+                        r#"{"id":10,"name":"Advanced Systems","slug":"advanced-systems","description":"Deep systems guide","created_at":"2026-11-01T08:00:00Z","updated_at":"2026-11-25T12:00:00Z","updated_by":{"id":1,"name":"Admin"},"tags":[{"name":"team","value":"infra"},{"name":"rust","value":""}],"shelves":[{"id":5,"name":"Engineering Shelf","slug":"engineering-shelf"}],"contents":[{"id":20,"name":"Concurrency","slug":"concurrency","type":"chapter","pages":[{"id":42,"name":"Rust Guide","slug":"rust-guide"}]}]}"#,
                     )
                 } else if first_line.contains("/api/books") {
                     (
                         "200 OK",
                         "application/json",
                         r#"{"data":[{"id":10,"name":"Advanced Systems","slug":"advanced-systems","description":"Deep systems guide","created_at":"2026-11-01T08:00:00Z","updated_at":"2026-11-25T12:00:00Z","updated_by":1}],"total":1}"#,
+                    )
+                } else if first_line.contains("/api/shelves/5") {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"id":5,"name":"Engineering Shelf","slug":"engineering-shelf","description":"All engineering books","created_at":"2026-10-15T09:00:00Z","updated_at":"2026-11-24T11:00:00Z","tags":[{"name":"org","value":"eng"}],"books":[{"id":10,"name":"Advanced Systems","slug":"advanced-systems"}]}"#,
                     )
                 } else if first_line.contains("/api/shelves") {
                     (
@@ -129,7 +135,7 @@ async fn spawn_mock_bookstack() -> (String, tokio::task::JoinHandle<()>) {
                     (
                         "200 OK",
                         "application/json",
-                        r#"{"id":20,"book_id":10,"name":"Concurrency","slug":"concurrency","description":"Threads and channels","created_at":"2026-11-02T09:00:00Z","updated_at":"2026-11-25T14:00:00Z","pages":[{"id":42,"name":"Rust Guide","slug":"rust-guide"}]}"#,
+                        r#"{"id":20,"book_id":10,"book_slug":"advanced-systems","name":"Concurrency","slug":"concurrency","description":"Threads and channels","created_at":"2026-11-02T09:00:00Z","updated_at":"2026-11-25T14:00:00Z","pages":[{"id":42,"name":"Rust Guide","slug":"rust-guide"}]}"#,
                     )
                 } else if first_line.contains("/api/chapters") {
                     (
@@ -175,7 +181,7 @@ async fn test_server_tool_definitions() {
     let server = BookStackServer::new(client);
 
     let tools = server.tool_router.list_all();
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 24);
 
     let expected_tools = [
         "search_content",
@@ -190,6 +196,9 @@ async fn test_server_tool_definitions() {
         "update_book",
         "delete_book",
         "list_shelves",
+        "get_shelf_details",
+        "add_books_to_shelf",
+        "remove_books_from_shelf",
         "create_shelf",
         "update_shelf",
         "delete_shelf",
@@ -257,7 +266,7 @@ async fn test_server_tool_definitions() {
 #[tokio::test]
 async fn test_tools_execution_with_mock_bookstack() {
     let (base_url, _handle) = spawn_mock_bookstack().await;
-    let config = Config::new(base_url, "test_token_id", "test_token_secret").unwrap();
+    let config = Config::new(&base_url, "test_token_id", "test_token_secret").unwrap();
     let client = Arc::new(BookStackClient::new(&config));
     let server = BookStackServer::new(client);
 
@@ -296,6 +305,7 @@ async fn test_tools_execution_with_mock_bookstack() {
         }))
         .await
         .expect("list_books failed");
+    assert!(books_res.contains("*Showing 1 of 1 total (page 1, count 100)*"));
     assert!(books_res.contains("Advanced Systems"));
     assert!(books_res.contains("ID: 10"));
     assert!(books_res.contains("Updated: 2026-11-25T12:00:00Z (by User #1)"));
@@ -306,6 +316,9 @@ async fn test_tools_execution_with_mock_bookstack() {
         .await
         .expect("get_book_details failed");
     assert!(book_res.contains("Advanced Systems"));
+    assert!(book_res.contains(&format!("- **URL**: {}/books/advanced-systems", base_url)));
+    assert!(book_res.contains("- **Tags**: team=infra, rust"));
+    assert!(book_res.contains("- **Shelves**: Engineering Shelf (ID: 5, Slug: `engineering-shelf`)"));
     assert!(book_res.contains("Concurrency"));
     assert!(book_res.contains("Rust Guide"));
     assert!(book_res.contains("**Updated**: 2026-11-25T12:00:00Z (by Admin (ID: 1))"));
@@ -315,6 +328,7 @@ async fn test_tools_execution_with_mock_bookstack() {
         .list_shelves(Parameters(ListShelvesArgs::default()))
         .await
         .expect("list_shelves failed");
+    assert!(shelves_res.contains("*Showing 1 of 1 total (page 1, count 100)*"));
     assert!(shelves_res.contains("Engineering Shelf"));
     assert!(shelves_res.contains("ID: 5"));
     assert!(shelves_res.contains("Updated: 2026-11-24T11:00:00Z"));
@@ -325,14 +339,23 @@ async fn test_tools_execution_with_mock_bookstack() {
         .await
         .expect("read_chapter failed");
     assert!(chapter_res.contains("Concurrency"));
+    assert!(chapter_res.contains(&format!(
+        "- **URL**: {}/books/advanced-systems/chapter/concurrency",
+        base_url
+    )));
     assert!(chapter_res.contains("Rust Guide"));
     assert!(chapter_res.contains("**Updated**: 2026-11-25T14:00:00Z"));
 
     // 7. list_chapters
     let list_chap_res = server
-        .list_chapters(Parameters(ListChaptersArgs { book_id: Some(10) }))
+        .list_chapters(Parameters(ListChaptersArgs {
+            book_id: Some(10),
+            page: None,
+            count: None,
+        }))
         .await
         .expect("list_chapters failed");
+    assert!(list_chap_res.contains("*Showing 1 of 1 total (page 1, count 100)*"));
     assert!(list_chap_res.contains("Concurrency"));
     assert!(list_chap_res.contains("ID: 20"));
     assert!(list_chap_res.contains("Updated: 2026-11-25T14:00:00Z"));
@@ -345,6 +368,7 @@ async fn test_tools_execution_with_mock_bookstack() {
         }))
         .await
         .expect("list_pages failed");
+    assert!(list_pages_res.contains("*Showing 1 of 1 total (page 1, count 100)*"));
     assert!(list_pages_res.contains("Rust Guide"));
     assert!(list_pages_res.contains("Revisions: 3"));
     assert!(list_pages_res.contains("Updated: 2026-11-26T15:30:00Z (by User #1)"));
@@ -363,7 +387,7 @@ async fn test_tools_execution_with_mock_bookstack() {
 #[tokio::test]
 async fn test_write_tools_execution_and_safety_guards() {
     let (base_url, _handle) = spawn_mock_bookstack().await;
-    let config = Config::new(base_url, "test_token_id", "test_token_secret").unwrap();
+    let config = Config::new(&base_url, "test_token_id", "test_token_secret").unwrap();
     let client = Arc::new(BookStackClient::new(&config));
 
     // Server with allow_delete = false (default)
@@ -404,6 +428,7 @@ async fn test_write_tools_execution_and_safety_guards() {
         .expect("create_page failed");
     assert!(page_res.contains("# Page Created Successfully"));
     assert!(page_res.contains("**ID**: 42"));
+    assert!(page_res.contains(&format!("- **URL**: {}/link/42", base_url)));
 
     // Test update_page success
     let update_res = server
@@ -420,6 +445,7 @@ async fn test_write_tools_execution_and_safety_guards() {
         .await
         .expect("update_page failed");
     assert!(update_res.contains("# Page Updated Successfully"));
+    assert!(update_res.contains(&format!("- **URL**: {}/link/42", base_url)));
 
     // Test delete_page guarded by allow_delete = false
     let delete_denied = server
@@ -468,6 +494,10 @@ async fn test_write_tools_execution_and_safety_guards() {
         .await
         .expect("create_chapter failed");
     assert!(ch_res.contains("# Chapter Created Successfully"));
+    assert!(ch_res.contains(&format!(
+        "- **URL**: {}/books/advanced-systems/chapter/new-chapter",
+        base_url
+    )));
 
     let ch_up_res = server_with_delete
         .update_chapter(Parameters(UpdateChapterArgs {
@@ -483,6 +513,10 @@ async fn test_write_tools_execution_and_safety_guards() {
         .await
         .expect("update_chapter failed");
     assert!(ch_up_res.contains("# Chapter Updated Successfully"));
+    assert!(ch_up_res.contains(&format!(
+        "- **URL**: {}/books/advanced-systems/chapter/updated-chapter",
+        base_url
+    )));
 
     let ch_del_res = server_with_delete
         .delete_chapter(Parameters(DeleteChapterArgs {
@@ -501,10 +535,12 @@ async fn test_write_tools_execution_and_safety_guards() {
             description_html: None,
             tags: None,
             default_template_id: None,
+            shelf_ids: None,
         }))
         .await
         .expect("create_book failed");
     assert!(b_res.contains("# Book Created Successfully"));
+    assert!(b_res.contains(&format!("- **URL**: {}/books/new-book", base_url)));
 
     let b_up_res = server_with_delete
         .update_book(Parameters(UpdateBookArgs {
@@ -518,6 +554,7 @@ async fn test_write_tools_execution_and_safety_guards() {
         .await
         .expect("update_book failed");
     assert!(b_up_res.contains("# Book Updated Successfully"));
+    assert!(b_up_res.contains(&format!("- **URL**: {}/books/updated-book", base_url)));
 
     let b_del_res = server_with_delete
         .delete_book(Parameters(DeleteBookArgs {
@@ -540,6 +577,7 @@ async fn test_write_tools_execution_and_safety_guards() {
         .await
         .expect("create_shelf failed");
     assert!(s_res.contains("# Shelf Created Successfully"));
+    assert!(s_res.contains(&format!("- **URL**: {}/shelves/new-shelf", base_url)));
 
     let s_up_res = server_with_delete
         .update_shelf(Parameters(UpdateShelfArgs {
@@ -553,6 +591,7 @@ async fn test_write_tools_execution_and_safety_guards() {
         .await
         .expect("update_shelf failed");
     assert!(s_up_res.contains("# Shelf Updated Successfully"));
+    assert!(s_up_res.contains(&format!("- **URL**: {}/shelves/updated-shelf", base_url)));
 
     let s_del_res = server_with_delete
         .delete_shelf(Parameters(DeleteShelfArgs {
@@ -648,7 +687,7 @@ async fn test_main_binary_stdio_initialize() -> anyhow::Result<()> {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 24);
 
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(tool_names.contains(&"search_content"));
@@ -663,6 +702,9 @@ async fn test_main_binary_stdio_initialize() -> anyhow::Result<()> {
     assert!(tool_names.contains(&"update_book"));
     assert!(tool_names.contains(&"delete_book"));
     assert!(tool_names.contains(&"list_shelves"));
+    assert!(tool_names.contains(&"get_shelf_details"));
+    assert!(tool_names.contains(&"add_books_to_shelf"));
+    assert!(tool_names.contains(&"remove_books_from_shelf"));
     assert!(tool_names.contains(&"create_shelf"));
     assert!(tool_names.contains(&"update_shelf"));
     assert!(tool_names.contains(&"delete_shelf"));
@@ -769,4 +811,452 @@ async fn test_get_recent_activity_fallback_on_403() {
     assert!(res.contains("Recent Activity (Recently Updated Pages)"));
     assert!(res.contains("Fallback Page"));
     assert!(res.contains("Updated: 2026-11-26T18:00:00Z (by User #2)"));
+}
+
+async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, String) {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let header_end = loop {
+        let n = socket.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            return (String::new(), String::new());
+        }
+        data.extend_from_slice(&buf[..n]);
+        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+
+    let headers = String::from_utf8_lossy(&data[..header_end]).to_string();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    while data.len() < header_end + content_length {
+        let n = socket.read(&mut buf).await.unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+
+    let body = String::from_utf8_lossy(&data[header_end..data.len().min(header_end + content_length)])
+        .to_string();
+    let first_line = headers.lines().next().unwrap_or("").to_string();
+    (first_line, body)
+}
+
+#[tokio::test]
+async fn test_get_shelf_details_with_books_and_empty() {
+    use mcp_bookstack::server::GetShelfDetailsArgs;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (first_line, _) = read_http_request(&mut socket).await;
+                let (status, body) = if first_line.starts_with("GET /api/shelves/5 ") {
+                    (
+                        "200 OK",
+                        r#"{"id":5,"name":"Engineering Shelf","slug":"engineering-shelf","description":"Core engineering docs","created_at":"2026-10-15T09:00:00Z","updated_at":"2026-11-24T11:00:00Z","tags":[{"name":"team","value":"platform"},{"name":"internal","value":""}],"books":[{"id":10,"name":"Systems Book","slug":"systems-book"},{"id":20,"name":"API Book","slug":"api-book"}]}"#,
+                    )
+                } else if first_line.starts_with("GET /api/shelves/6 ") {
+                    (
+                        "200 OK",
+                        r#"{"id":6,"name":"Empty Shelf","slug":"empty-shelf","description":"Nothing here yet","tags":[],"books":[]}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":{"code":404,"message":"Not Found"}}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let config = Config::new(&base_url, "id", "secret").unwrap();
+    let server = BookStackServer::new(Arc::new(BookStackClient::new(&config)));
+
+    let res = server
+        .get_shelf_details(Parameters(GetShelfDetailsArgs { shelf_id: 5 }))
+        .await
+        .expect("get_shelf_details(5) failed");
+    assert!(res.contains("# Shelf: Engineering Shelf (ID: 5)"));
+    assert!(res.contains("- **Slug**: `engineering-shelf`"));
+    assert!(res.contains(&format!("- **URL**: {}/shelves/engineering-shelf", base_url)));
+    assert!(res.contains("- **Description**: Core engineering docs"));
+    assert!(res.contains("- **Tags**: team=platform, internal"));
+    assert!(res.contains(&format!(
+        "- **Systems Book** (ID: 10, Slug: `systems-book`, URL: {}/books/systems-book)",
+        base_url
+    )));
+    assert!(res.contains(&format!(
+        "- **API Book** (ID: 20, Slug: `api-book`, URL: {}/books/api-book)",
+        base_url
+    )));
+
+    let empty_res = server
+        .get_shelf_details(Parameters(GetShelfDetailsArgs { shelf_id: 6 }))
+        .await
+        .expect("get_shelf_details(6) failed");
+    assert!(empty_res.contains("# Shelf: Empty Shelf (ID: 6)"));
+    assert!(empty_res.contains(&format!("- **URL**: {}/shelves/empty-shelf", base_url)));
+    assert!(empty_res.contains("No books assigned to this shelf."));
+}
+
+#[tokio::test]
+async fn test_add_and_remove_books_from_shelf() {
+    use mcp_bookstack::server::{AddBooksToShelfArgs, RemoveBooksFromShelfArgs};
+    use tokio::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let shelf_books = Arc::new(Mutex::new(vec![10u64, 20u64]));
+    let put_payloads = Arc::new(Mutex::new(Vec::<Vec<u64>>::new()));
+
+    let books_state = shelf_books.clone();
+    let puts_state = put_payloads.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let books_state = books_state.clone();
+            let puts_state = puts_state.clone();
+            tokio::spawn(async move {
+                let (first_line, body) = read_http_request(&mut socket).await;
+                let (status, resp_body) = if first_line.starts_with("GET /api/shelves/5 ") {
+                    let ids = books_state.lock().await.clone();
+                    let books_json: Vec<serde_json::Value> = ids
+                        .iter()
+                        .map(|id| {
+                            serde_json::json!({
+                                "id": id,
+                                "name": format!("Book {}", id),
+                                "slug": format!("book-{}", id)
+                            })
+                        })
+                        .collect();
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "id": 5,
+                            "name": "Engineering Shelf",
+                            "slug": "engineering-shelf",
+                            "books": books_json
+                        })
+                        .to_string(),
+                    )
+                } else if first_line.starts_with("PUT /api/shelves/5 ") {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let ids: Vec<u64> = parsed["books"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_u64().unwrap())
+                        .collect();
+                    puts_state.lock().await.push(ids.clone());
+                    *books_state.lock().await = ids.clone();
+                    let books_json: Vec<serde_json::Value> = ids
+                        .iter()
+                        .map(|id| {
+                            serde_json::json!({
+                                "id": id,
+                                "name": format!("Book {}", id),
+                                "slug": format!("book-{}", id)
+                            })
+                        })
+                        .collect();
+                    (
+                        "200 OK",
+                        serde_json::json!({
+                            "id": 5,
+                            "name": "Engineering Shelf",
+                            "slug": "engineering-shelf",
+                            "books": books_json
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":{"code":404,"message":"Not Found"}}"#.to_string())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let config = Config::new(&base_url, "id", "secret").unwrap();
+    let server = BookStackServer::new(Arc::new(BookStackClient::new(&config)));
+
+    // Reject empty book_ids with invalid_params
+    let add_err = server
+        .add_books_to_shelf(Parameters(AddBooksToShelfArgs {
+            shelf_id: 5,
+            book_ids: vec![],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(add_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+    let remove_err = server
+        .remove_books_from_shelf(Parameters(RemoveBooksFromShelfArgs {
+            shelf_id: 5,
+            book_ids: vec![],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(remove_err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+    // Add books preserves existing [10, 20] and appends 30 (deduping 20)
+    let add_res = server
+        .add_books_to_shelf(Parameters(AddBooksToShelfArgs {
+            shelf_id: 5,
+            book_ids: vec![20, 30],
+        }))
+        .await
+        .expect("add_books_to_shelf failed");
+    assert!(add_res.contains("# Books Added to Shelf"));
+    assert!(add_res.contains(&format!("- **URL**: {}/shelves/engineering-shelf", base_url)));
+    assert!(add_res.contains("- **Books on Shelf**: 3"));
+    assert!(add_res.contains("Book 10"));
+    assert!(add_res.contains("Book 20"));
+    assert!(add_res.contains("Book 30"));
+
+    // Remove only 20 while preserving 10 and 30
+    let remove_res = server
+        .remove_books_from_shelf(Parameters(RemoveBooksFromShelfArgs {
+            shelf_id: 5,
+            book_ids: vec![20],
+        }))
+        .await
+        .expect("remove_books_from_shelf failed");
+    assert!(remove_res.contains("# Books Removed from Shelf"));
+    assert!(remove_res.contains("- **Books on Shelf**: 2"));
+    assert!(remove_res.contains("Book 10"));
+    assert!(!remove_res.contains("Book 20"));
+    assert!(remove_res.contains("Book 30"));
+
+    let puts = put_payloads.lock().await;
+    assert_eq!(puts.len(), 2);
+    assert_eq!(puts[0], vec![10, 20, 30]);
+    assert_eq!(puts[1], vec![10, 30]);
+}
+
+#[tokio::test]
+async fn test_create_book_with_shelf_ids_success_and_partial_failure() {
+    use mcp_bookstack::server::CreateBookArgs;
+    use tokio::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let shelf5_put = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let shelf5_put_state = shelf5_put.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let shelf5_put_state = shelf5_put_state.clone();
+            tokio::spawn(async move {
+                let (first_line, body) = read_http_request(&mut socket).await;
+                let (status, resp_body) = if first_line.starts_with("POST /api/books ") {
+                    (
+                        "200 OK",
+                        r#"{"id":100,"name":"Runbooks","slug":"runbooks"}"#.to_string(),
+                    )
+                } else if first_line.starts_with("GET /api/shelves/5 ") {
+                    (
+                        "200 OK",
+                        r#"{"id":5,"name":"Ops Shelf","slug":"ops-shelf","books":[{"id":1,"name":"Existing","slug":"existing"}]}"#.to_string(),
+                    )
+                } else if first_line.starts_with("PUT /api/shelves/5 ") {
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let ids: Vec<u64> = parsed["books"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|v| v.as_u64().unwrap())
+                        .collect();
+                    *shelf5_put_state.lock().await = ids;
+                    (
+                        "200 OK",
+                        r#"{"id":5,"name":"Ops Shelf","slug":"ops-shelf","books":[{"id":1,"name":"Existing","slug":"existing"},{"id":100,"name":"Runbooks","slug":"runbooks"}]}"#.to_string(),
+                    )
+                } else if first_line.starts_with("GET /api/shelves/7 ") {
+                    (
+                        "200 OK",
+                        r#"{"id":7,"name":"SRE Shelf","slug":"sre-shelf","books":[]}"#.to_string(),
+                    )
+                } else if first_line.starts_with("PUT /api/shelves/7 ") {
+                    (
+                        "200 OK",
+                        r#"{"id":7,"name":"SRE Shelf","slug":"sre-shelf","books":[{"id":100,"name":"Runbooks","slug":"runbooks"}]}"#.to_string(),
+                    )
+                } else if first_line.starts_with("GET /api/shelves/99 ") {
+                    (
+                        "404 Not Found",
+                        r#"{"error":{"code":404,"message":"Shelf not found"}}"#.to_string(),
+                    )
+                } else {
+                    (
+                        "403 Forbidden",
+                        r#"{"error":{"code":403,"message":"Forbidden"}}"#.to_string(),
+                    )
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let config = Config::new(&base_url, "id", "secret").unwrap();
+    let server = BookStackServer::new(Arc::new(BookStackClient::new(&config)));
+
+    // 1. Success linking to multiple shelves (with duplicate shelf_id deduplicated)
+    let ok_res = server
+        .create_book(Parameters(CreateBookArgs {
+            name: "Runbooks".to_string(),
+            description: None,
+            description_html: None,
+            tags: None,
+            default_template_id: None,
+            shelf_ids: Some(vec![5, 5, 7]),
+        }))
+        .await
+        .expect("create_book with shelf_ids failed");
+    assert!(ok_res.contains("# Book Created Successfully"));
+    assert!(ok_res.contains(&format!("- **URL**: {}/books/runbooks", base_url)));
+    assert!(ok_res.contains("## Shelf Links"));
+    assert!(ok_res.contains("- **Linked**: Ops Shelf (ID: 5), SRE Shelf (ID: 7)"));
+    assert!(!ok_res.contains("Warnings / Failed"));
+    assert_eq!(*shelf5_put.lock().await, vec![1, 100]);
+
+    // 2. Partial failure: shelf 5 succeeds, shelf 99 returns 404
+    let partial_res = server
+        .create_book(Parameters(CreateBookArgs {
+            name: "Runbooks".to_string(),
+            description: None,
+            description_html: None,
+            tags: None,
+            default_template_id: None,
+            shelf_ids: Some(vec![5, 99]),
+        }))
+        .await
+        .expect("create_book with partial shelf failure should still return Ok");
+    assert!(partial_res.contains("# Book Created Successfully"));
+    assert!(partial_res.contains("**ID**: 100"));
+    assert!(partial_res.contains(&format!("- **URL**: {}/books/runbooks", base_url)));
+    assert!(partial_res.contains("## Shelf Links"));
+    assert!(partial_res.contains("- **Linked**: Ops Shelf (ID: 5)"));
+    assert!(partial_res.contains("- **Warnings / Failed**:"));
+    assert!(partial_res.contains("Shelf ID 99:"));
+}
+
+#[tokio::test]
+async fn test_pagination_headers_with_explicit_page_and_count() {
+    use mcp_bookstack::server::{ListBooksArgs, ListChaptersArgs, ListPagesArgs, ListShelvesArgs};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let (first_line, _) = read_http_request(&mut socket).await;
+                let body = if first_line.contains("/api/books") {
+                    r#"{"data":[{"id":1,"name":"B1","slug":"b1"}],"total":42}"#
+                } else if first_line.contains("/api/shelves") {
+                    r#"{"data":[{"id":2,"name":"S1","slug":"s1"}],"total":42}"#
+                } else if first_line.contains("/api/chapters") {
+                    r#"{"data":[{"id":3,"book_id":1,"name":"C1","slug":"c1"}],"total":42}"#
+                } else if first_line.contains("/api/pages") {
+                    r#"{"data":[{"id":4,"name":"P1","slug":"p1"}],"total":42}"#
+                } else {
+                    r#"{"data":[],"total":0}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let config = Config::new(&base_url, "id", "secret").unwrap();
+    let server = BookStackServer::new(Arc::new(BookStackClient::new(&config)));
+
+    let books = server
+        .list_books(Parameters(ListBooksArgs {
+            page: Some(2),
+            count: Some(10),
+        }))
+        .await
+        .unwrap();
+    assert!(books.contains("*Showing 1 of 42 total (page 2, count 10)*"));
+
+    let shelves = server
+        .list_shelves(Parameters(ListShelvesArgs {
+            page: Some(2),
+            count: Some(10),
+        }))
+        .await
+        .unwrap();
+    assert!(shelves.contains("*Showing 1 of 42 total (page 2, count 10)*"));
+
+    let chapters = server
+        .list_chapters(Parameters(ListChaptersArgs {
+            book_id: None,
+            page: Some(2),
+            count: Some(10),
+        }))
+        .await
+        .unwrap();
+    assert!(chapters.contains("*Showing 1 of 42 total (page 2, count 10)*"));
+
+    let pages = server
+        .list_pages(Parameters(ListPagesArgs {
+            page: Some(2),
+            count: Some(10),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+    assert!(pages.contains("*Showing 1 of 42 total (page 2, count 10)*"));
 }

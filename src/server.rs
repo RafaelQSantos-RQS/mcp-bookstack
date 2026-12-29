@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::client::{ApiHttpError, BookStackClient};
 use crate::models::{
-    CreateBookPayload, CreateChapterPayload, CreatePagePayload, CreateShelfPayload, TagInput,
-    UpdateBookPayload, UpdateChapterPayload, UpdatePagePayload, UpdateShelfPayload,
+    CreateBookPayload, CreateChapterPayload, CreatePagePayload, CreateShelfPayload, ShelfDetails,
+    Tag, TagInput, UpdateBookPayload, UpdateChapterPayload, UpdatePagePayload, UpdateShelfPayload,
     format_user_summary, nullable_integer_schema,
 };
 
@@ -187,6 +187,10 @@ pub struct CreateBookArgs {
     #[serde(default)]
     #[schemars(schema_with = "nullable_integer_schema")]
     pub default_template_id: Option<u64>,
+    /// Optional list of shelf IDs to safely link this book to (preserves existing books on those shelves)
+    #[serde(default)]
+    #[schemars(schema_with = "anyof_nullable_u64_vec_schema")]
+    pub shelf_ids: Option<Vec<u64>>,
 }
 
 /// Arguments for `update_book` tool.
@@ -238,6 +242,31 @@ pub struct ListShelvesArgs {
     pub count: Option<u32>,
 }
 
+/// Arguments for `get_shelf_details` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct GetShelfDetailsArgs {
+    /// ID of the shelf to get details for
+    pub shelf_id: u64,
+}
+
+/// Arguments for `add_books_to_shelf` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct AddBooksToShelfArgs {
+    /// ID of the shelf to add books to
+    pub shelf_id: u64,
+    /// List of book IDs to add to the shelf (existing books are preserved)
+    pub book_ids: Vec<u64>,
+}
+
+/// Arguments for `remove_books_from_shelf` tool.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RemoveBooksFromShelfArgs {
+    /// ID of the shelf to remove books from
+    pub shelf_id: u64,
+    /// List of book IDs to remove from the shelf (other books are preserved)
+    pub book_ids: Vec<u64>,
+}
+
 /// Arguments for `create_shelf` tool.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CreateShelfArgs {
@@ -278,7 +307,8 @@ pub struct UpdateShelfArgs {
     #[serde(default)]
     #[schemars(schema_with = "anyof_nullable_string_schema")]
     pub description_html: Option<String>,
-    /// Optional list of book IDs to set on this shelf
+    /// Optional list of book IDs that REPLACES the entire list of books on this shelf.
+    /// For incremental additions or removals, use `add_books_to_shelf` or `remove_books_from_shelf` instead.
     #[serde(default)]
     #[schemars(schema_with = "anyof_nullable_u64_vec_schema")]
     pub books: Option<Vec<u64>>,
@@ -304,6 +334,14 @@ pub struct ListChaptersArgs {
     #[serde(default)]
     #[schemars(schema_with = "nullable_integer_schema")]
     pub book_id: Option<u64>,
+    /// Optional page number for pagination
+    #[serde(default)]
+    #[schemars(schema_with = "nullable_integer_schema")]
+    pub page: Option<u32>,
+    /// Optional number of items per page
+    #[serde(default)]
+    #[schemars(schema_with = "nullable_integer_schema")]
+    pub count: Option<u32>,
 }
 
 /// Arguments for `read_chapter` tool.
@@ -565,17 +603,22 @@ impl BookStackServer {
         params: Parameters<ListBooksArgs>,
     ) -> Result<String, rmcp::ErrorData> {
         let args = params.0;
-        let books = self
+        let resp = self
             .client
             .list_books(args.page, args.count)
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
         let mut out = String::from("# Books\n\n");
-        if books.is_empty() {
+        if let Some(header) =
+            format_pagination_header(resp.data.len(), resp.total, args.page, args.count)
+        {
+            out.push_str(&header);
+        }
+        if resp.data.is_empty() {
             out.push_str("No books found.\n");
         } else {
-            for b in &books {
+            for b in &resp.data {
                 out.push_str(&format!(
                     "- **{}** (ID: {}, Slug: `{}`)\n",
                     b.name, b.id, b.slug
@@ -618,6 +661,13 @@ impl BookStackServer {
 
         let mut out = format!("# Book: {} (ID: {})\n\n", book.name, book.id);
         out.push_str(&format!("- **Slug**: `{}`\n", book.slug));
+        let fallback_url = self.client.book_web_url(&book.slug);
+        let url = book
+            .url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(&fallback_url);
+        out.push_str(&format!("- **URL**: {}\n", url));
         if let Some(ref desc) = book.description
             && !desc.trim().is_empty()
         {
@@ -632,6 +682,12 @@ impl BookStackServer {
             book.created_by.as_ref(),
             book.updated_by.as_ref(),
         );
+        if let Some(tags_line) = format_tags_line(book.tags.as_deref()) {
+            out.push_str(&tags_line);
+        }
+        if let Some(shelves_line) = format_book_shelves_line(book.shelves.as_deref()) {
+            out.push_str(&shelves_line);
+        }
 
         out.push_str("\n## Contents\n\n");
         if let Some(ref contents) = book.contents {
@@ -693,17 +749,22 @@ impl BookStackServer {
         params: Parameters<ListShelvesArgs>,
     ) -> Result<String, rmcp::ErrorData> {
         let args = params.0;
-        let shelves = self
+        let resp = self
             .client
             .list_shelves(args.page, args.count)
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
         let mut out = String::from("# Shelves\n\n");
-        if shelves.is_empty() {
+        if let Some(header) =
+            format_pagination_header(resp.data.len(), resp.total, args.page, args.count)
+        {
+            out.push_str(&header);
+        }
+        if resp.data.is_empty() {
             out.push_str("No shelves found.\n");
         } else {
-            for s in &shelves {
+            for s in &resp.data {
                 out.push_str(&format!(
                     "- **{}** (ID: {}, Slug: `{}`)\n",
                     s.name, s.id, s.slug
@@ -728,6 +789,129 @@ impl BookStackServer {
         Ok(out)
     }
 
+    /// Get detailed shelf information, description, tags, and assigned books.
+    #[tool(
+        name = "get_shelf_details",
+        description = "Get detailed shelf information, description, tags, and assigned books"
+    )]
+    pub async fn get_shelf_details(
+        &self,
+        params: Parameters<GetShelfDetailsArgs>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let args = params.0;
+        let shelf = self
+            .client
+            .get_shelf(args.shelf_id)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        let mut out = format!("# Shelf: {} (ID: {})\n\n", shelf.name, shelf.id);
+        out.push_str(&format!("- **Slug**: `{}`\n", shelf.slug));
+        let fallback_url = self.client.shelf_web_url(&shelf.slug);
+        let url = shelf
+            .url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(&fallback_url);
+        out.push_str(&format!("- **URL**: {}\n", url));
+        if let Some(ref desc) = shelf.description
+            && !desc.trim().is_empty()
+        {
+            out.push_str(&format!("- **Description**: {}\n", desc.trim()));
+        }
+        append_audit_metadata(
+            &mut out,
+            "- ",
+            true,
+            shelf.created_at.as_deref(),
+            shelf.updated_at.as_deref(),
+            shelf.created_by.as_ref(),
+            shelf.updated_by.as_ref(),
+        );
+        if let Some(tags_line) = format_tags_line(shelf.tags.as_deref()) {
+            out.push_str(&tags_line);
+        }
+
+        out.push_str("\n## Books\n\n");
+        if let Some(ref books) = shelf.books
+            && !books.is_empty()
+        {
+            for b in books {
+                out.push_str(&format!(
+                    "- **{}** (ID: {}, Slug: `{}`, URL: {})\n",
+                    b.name,
+                    b.id,
+                    b.slug,
+                    self.client.book_web_url(&b.slug)
+                ));
+            }
+        } else {
+            out.push_str("No books assigned to this shelf.\n");
+        }
+
+        Ok(out)
+    }
+
+    /// Add one or more books to a shelf while preserving existing books on the shelf.
+    #[tool(
+        name = "add_books_to_shelf",
+        description = "Safely add book IDs to a shelf while preserving all existing books on that shelf"
+    )]
+    pub async fn add_books_to_shelf(
+        &self,
+        params: Parameters<AddBooksToShelfArgs>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let args = params.0;
+        if args.book_ids.is_empty() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "book_ids must not be empty when adding books to a shelf.",
+                None,
+            ));
+        }
+
+        let shelf = self
+            .client
+            .add_books_to_shelf(args.shelf_id, &args.book_ids)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        Ok(format_shelf_mutation_response(
+            "# Books Added to Shelf",
+            &shelf,
+            self.client.as_ref(),
+        ))
+    }
+
+    /// Remove one or more books from a shelf while preserving other books on the shelf.
+    #[tool(
+        name = "remove_books_from_shelf",
+        description = "Safely remove specific book IDs from a shelf while preserving all other books on that shelf"
+    )]
+    pub async fn remove_books_from_shelf(
+        &self,
+        params: Parameters<RemoveBooksFromShelfArgs>,
+    ) -> Result<String, rmcp::ErrorData> {
+        let args = params.0;
+        if args.book_ids.is_empty() {
+            return Err(rmcp::ErrorData::invalid_params(
+                "book_ids must not be empty when removing books from a shelf.",
+                None,
+            ));
+        }
+
+        let shelf = self
+            .client
+            .remove_books_from_shelf(args.shelf_id, &args.book_ids)
+            .await
+            .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
+
+        Ok(format_shelf_mutation_response(
+            "# Books Removed from Shelf",
+            &shelf,
+            self.client.as_ref(),
+        ))
+    }
+
     /// Get detailed chapter information and its child pages.
     #[tool(
         name = "read_chapter",
@@ -747,6 +931,14 @@ impl BookStackServer {
         let mut out = format!("# Chapter: {} (ID: {})\n\n", chapter.name, chapter.id);
         out.push_str(&format!("- **Book ID**: {}\n", chapter.book_id));
         out.push_str(&format!("- **Slug**: `{}`\n", chapter.slug));
+        if let Some(url) = resolve_chapter_url(
+            self.client.as_ref(),
+            chapter.url.as_deref(),
+            chapter.book_slug.as_deref(),
+            &chapter.slug,
+        ) {
+            out.push_str(&format!("- **URL**: {}\n", url));
+        }
         if let Some(ref desc) = chapter.description
             && !desc.trim().is_empty()
         {
@@ -791,17 +983,22 @@ impl BookStackServer {
         params: Parameters<ListChaptersArgs>,
     ) -> Result<String, rmcp::ErrorData> {
         let args = params.0;
-        let chapters = self
+        let resp = self
             .client
-            .list_chapters(args.book_id)
+            .list_chapters(args.book_id, args.page, args.count)
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
         let mut out = String::from("# Chapters\n\n");
-        if chapters.is_empty() {
+        if let Some(header) =
+            format_pagination_header(resp.data.len(), resp.total, args.page, args.count)
+        {
+            out.push_str(&header);
+        }
+        if resp.data.is_empty() {
             out.push_str("No chapters found.\n");
         } else {
-            for c in &chapters {
+            for c in &resp.data {
                 out.push_str(&format!(
                     "- **{}** (ID: {}, Book ID: {}, Slug: `{}`)\n",
                     c.name, c.id, c.book_id, c.slug
@@ -859,9 +1056,17 @@ impl BookStackServer {
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
+        let fallback_url =
+            self.client
+                .page_web_url(page.book_slug.as_deref(), &page.slug, page.id);
+        let url = page
+            .url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(&fallback_url);
         let mut out = format!(
-            "# Page Created Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n",
-            page.name, page.id, page.slug
+            "# Page Created Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n- **URL**: {}\n",
+            page.name, page.id, page.slug, url
         );
         if let Some(bid) = page.book_id {
             out.push_str(&format!("- **Book ID**: {}\n", bid));
@@ -899,9 +1104,17 @@ impl BookStackServer {
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
+        let fallback_url =
+            self.client
+                .page_web_url(page.book_slug.as_deref(), &page.slug, page.id);
+        let url = page
+            .url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(&fallback_url);
         let mut out = format!(
-            "# Page Updated Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n",
-            page.name, page.id, page.slug
+            "# Page Updated Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n- **URL**: {}\n",
+            page.name, page.id, page.slug, url
         );
         if let Some(bid) = page.book_id {
             out.push_str(&format!("- **Book ID**: {}\n", bid));
@@ -962,10 +1175,20 @@ impl BookStackServer {
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
-        Ok(format!(
+        let mut out = format!(
             "# Chapter Created Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Book ID**: {}\n- **Slug**: `{}`\n",
             chapter.name, chapter.id, chapter.book_id, chapter.slug
-        ))
+        );
+        if let Some(url) = resolve_chapter_url(
+            self.client.as_ref(),
+            chapter.url.as_deref(),
+            chapter.book_slug.as_deref(),
+            &chapter.slug,
+        ) {
+            out.push_str(&format!("- **URL**: {}\n", url));
+        }
+
+        Ok(out)
     }
 
     /// Update an existing chapter's details.
@@ -994,10 +1217,20 @@ impl BookStackServer {
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
-        Ok(format!(
+        let mut out = format!(
             "# Chapter Updated Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Book ID**: {}\n- **Slug**: `{}`\n",
             chapter.name, chapter.id, chapter.book_id, chapter.slug
-        ))
+        );
+        if let Some(url) = resolve_chapter_url(
+            self.client.as_ref(),
+            chapter.url.as_deref(),
+            chapter.book_slug.as_deref(),
+            &chapter.slug,
+        ) {
+            out.push_str(&format!("- **URL**: {}\n", url));
+        }
+
+        Ok(out)
     }
 
     /// Delete a chapter (moves it to the BookStack recycle bin). Requires confirmation.
@@ -1044,10 +1277,50 @@ impl BookStackServer {
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
-        Ok(format!(
-            "# Book Created Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n",
-            book.name, book.id, book.slug
-        ))
+        let fallback_url = self.client.book_web_url(&book.slug);
+        let url = book
+            .url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(&fallback_url);
+        let mut out = format!(
+            "# Book Created Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n- **URL**: {}\n",
+            book.name, book.id, book.slug, url
+        );
+
+        if let Some(raw_shelf_ids) = args.shelf_ids
+            && !raw_shelf_ids.is_empty()
+        {
+            let mut deduped: Vec<u64> = Vec::with_capacity(raw_shelf_ids.len());
+            for shelf_id in raw_shelf_ids {
+                if !deduped.contains(&shelf_id) {
+                    deduped.push(shelf_id);
+                }
+            }
+
+            let mut linked: Vec<String> = Vec::new();
+            let mut failed: Vec<String> = Vec::new();
+
+            for shelf_id in deduped {
+                match self.client.add_books_to_shelf(shelf_id, &[book.id]).await {
+                    Ok(shelf) => linked.push(format!("{} (ID: {})", shelf.name, shelf.id)),
+                    Err(e) => failed.push(format!("Shelf ID {}: {}", shelf_id, e)),
+                }
+            }
+
+            out.push_str("\n## Shelf Links\n\n");
+            if !linked.is_empty() {
+                out.push_str(&format!("- **Linked**: {}\n", linked.join(", ")));
+            }
+            if !failed.is_empty() {
+                out.push_str("- **Warnings / Failed**:\n");
+                for msg in failed {
+                    out.push_str(&format!("  - {}\n", msg));
+                }
+            }
+        }
+
+        Ok(out)
     }
 
     /// Update an existing book's details.
@@ -1074,9 +1347,15 @@ impl BookStackServer {
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
+        let fallback_url = self.client.book_web_url(&book.slug);
+        let url = book
+            .url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(&fallback_url);
         Ok(format!(
-            "# Book Updated Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n",
-            book.name, book.id, book.slug
+            "# Book Updated Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n- **URL**: {}\n",
+            book.name, book.id, book.slug, url
         ))
     }
 
@@ -1127,16 +1406,22 @@ impl BookStackServer {
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
+        let fallback_url = self.client.shelf_web_url(&shelf.slug);
+        let url = shelf
+            .url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(&fallback_url);
         Ok(format!(
-            "# Shelf Created Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n",
-            shelf.name, shelf.id, shelf.slug
+            "# Shelf Created Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n- **URL**: {}\n",
+            shelf.name, shelf.id, shelf.slug, url
         ))
     }
 
     /// Update an existing bookshelf.
     #[tool(
         name = "update_shelf",
-        description = "Update an existing bookshelf's name, description, or assigned books in BookStack"
+        description = "Update an existing bookshelf's name, description, tags, or books in BookStack. WARNING: passing `books` replaces the ENTIRE list of books on the shelf; use `add_books_to_shelf` or `remove_books_from_shelf` for incremental changes."
     )]
     pub async fn update_shelf(
         &self,
@@ -1157,9 +1442,15 @@ impl BookStackServer {
             .await
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
+        let fallback_url = self.client.shelf_web_url(&shelf.slug);
+        let url = shelf
+            .url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .unwrap_or(&fallback_url);
         Ok(format!(
-            "# Shelf Updated Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n",
-            shelf.name, shelf.id, shelf.slug
+            "# Shelf Updated Successfully\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n- **URL**: {}\n",
+            shelf.name, shelf.id, shelf.slug, url
         ))
     }
 
@@ -1196,7 +1487,7 @@ impl BookStackServer {
         params: Parameters<ListPagesArgs>,
     ) -> Result<String, rmcp::ErrorData> {
         let args = params.0;
-        let pages = self
+        let resp = self
             .client
             .list_pages(
                 args.book_id,
@@ -1209,10 +1500,15 @@ impl BookStackServer {
             .map_err(|e| rmcp::ErrorData::internal_error(e.to_string(), None))?;
 
         let mut out = String::from("# Pages\n\n");
-        if pages.is_empty() {
+        if let Some(header) =
+            format_pagination_header(resp.data.len(), resp.total, args.page, args.count)
+        {
+            out.push_str(&header);
+        }
+        if resp.data.is_empty() {
             out.push_str("No pages found.\n");
         } else {
-            for p in &pages {
+            for p in &resp.data {
                 let mut meta = format!("ID: {}, Slug: `{}`", p.id, p.slug);
                 if let Some(bid) = p.book_id {
                     meta.push_str(&format!(", Book ID: {}", bid));
@@ -1308,7 +1604,7 @@ impl BookStackServer {
                     return Err(rmcp::ErrorData::internal_error(err.to_string(), None));
                 }
 
-                let pages = self
+                let resp = self
                     .client
                     .list_pages(None, None, None, Some(count), Some("-updated_at"))
                     .await
@@ -1318,10 +1614,10 @@ impl BookStackServer {
                     "# Recent Activity (Recently Updated Pages)\n\n\
                      *Note: `/api/audit-log` requires admin permissions; showing most recently updated pages instead.*\n\n",
                 );
-                if pages.is_empty() {
+                if resp.data.is_empty() {
                     out.push_str("No recently updated pages found.\n");
                 } else {
-                    for p in &pages {
+                    for p in &resp.data {
                         out.push_str(&format!(
                             "- **{}** (Page ID: {}, Slug: `{}`)\n",
                             p.name, p.id, p.slug
@@ -1341,6 +1637,112 @@ impl BookStackServer {
             }
         }
     }
+}
+
+/// Formats a pagination summary line when the API returns a `total` count.
+fn format_pagination_header(
+    shown: usize,
+    total: Option<u64>,
+    page: Option<u32>,
+    count: Option<u32>,
+) -> Option<String> {
+    let total = total?;
+    let p = page.unwrap_or(1).max(1);
+    let c = count.unwrap_or(100);
+    Some(format!(
+        "*Showing {} of {} total (page {}, count {})*\n\n",
+        shown, total, p, c
+    ))
+}
+
+/// Formats a list of tags into a single Markdown metadata line.
+fn format_tags_line(tags: Option<&[Tag]>) -> Option<String> {
+    let tags = tags.filter(|t| !t.is_empty())?;
+    let rendered: Vec<String> = tags
+        .iter()
+        .map(|t| {
+            if t.value.is_empty() {
+                t.name.clone()
+            } else {
+                format!("{}={}", t.name, t.value)
+            }
+        })
+        .collect();
+    Some(format!("- **Tags**: {}\n", rendered.join(", ")))
+}
+
+/// Formats shelves returned inside `BookDetails.shelves` into a single Markdown line.
+fn format_book_shelves_line(shelves: Option<&[serde_json::Value]>) -> Option<String> {
+    let shelves = shelves.filter(|s| !s.is_empty())?;
+    let rendered: Vec<String> = shelves
+        .iter()
+        .filter_map(|s| {
+            let name = s.get("name").and_then(|v| v.as_str());
+            let id = s.get("id").and_then(|v| v.as_u64());
+            let slug = s.get("slug").and_then(|v| v.as_str());
+            match (name, id, slug) {
+                (Some(n), Some(i), Some(sl)) => Some(format!("{} (ID: {}, Slug: `{}`)", n, i, sl)),
+                (Some(n), Some(i), None) => Some(format!("{} (ID: {})", n, i)),
+                (Some(n), None, _) => Some(n.to_string()),
+                (None, Some(i), _) => Some(format!("Shelf #{}", i)),
+                _ => None,
+            }
+        })
+        .collect();
+    if rendered.is_empty() {
+        None
+    } else {
+        Some(format!("- **Shelves**: {}\n", rendered.join(", ")))
+    }
+}
+
+/// Resolves a chapter's web URL, preferring `chapter.url` and falling back to `book_slug`.
+fn resolve_chapter_url(
+    client: &BookStackClient,
+    url: Option<&str>,
+    book_slug: Option<&str>,
+    chapter_slug: &str,
+) -> Option<String> {
+    if let Some(u) = url.filter(|u| !u.is_empty()) {
+        return Some(u.to_string());
+    }
+    book_slug
+        .filter(|bs| !bs.is_empty())
+        .map(|bs| client.chapter_web_url(bs, chapter_slug))
+}
+
+/// Formats the response for `add_books_to_shelf` and `remove_books_from_shelf`.
+fn format_shelf_mutation_response(
+    heading: &str,
+    shelf: &ShelfDetails,
+    client: &BookStackClient,
+) -> String {
+    let fallback_url = client.shelf_web_url(&shelf.slug);
+    let url = shelf
+        .url
+        .as_deref()
+        .filter(|u| !u.is_empty())
+        .unwrap_or(&fallback_url);
+    let mut out = format!(
+        "{}\n\n- **Name**: {}\n- **ID**: {}\n- **Slug**: `{}`\n- **URL**: {}\n",
+        heading, shelf.name, shelf.id, shelf.slug, url
+    );
+    if let Some(ref books) = shelf.books {
+        out.push_str(&format!("- **Books on Shelf**: {}\n", books.len()));
+        if !books.is_empty() {
+            out.push_str("\n## Books\n\n");
+            for b in books {
+                out.push_str(&format!(
+                    "- **{}** (ID: {}, Slug: `{}`, URL: {})\n",
+                    b.name,
+                    b.id,
+                    b.slug,
+                    client.book_web_url(&b.slug)
+                ));
+            }
+        }
+    }
+    out
 }
 
 /// Appends formatted `Updated` and `Created` audit metadata lines when available.
